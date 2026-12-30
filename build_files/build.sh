@@ -56,5 +56,6 @@ chown root:root /etc/alloy
 
 # systemctl enable podman.socket
 
-# dnf5 leaves state in /run, which bootc lint flags (runtime-only dir)
-rm -rf /run/dnf
+# dnf5 leaves state in /run and /var/lib/dnf/repos (countme files), which
+# bootc lint flags (runtime-only dir / /var content without tmpfiles.d)
+rm -rf /run/dnf /var/lib/dnf/repos
