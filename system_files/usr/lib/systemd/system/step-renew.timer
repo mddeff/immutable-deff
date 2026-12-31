@@ -1,0 +1,13 @@
+[Unit]
+Description=Check the step-ca machine certificate for renewal
+ConditionPathExists=/etc/step/certs/host.crt
+
+[Timer]
+# Frequent checks so a laptop that's only briefly on-network still renews.
+OnBootSec=5min
+OnCalendar=*:0/15
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
