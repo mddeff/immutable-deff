@@ -79,6 +79,11 @@ prometheus.exporter.unix "host" {
 		fs_types_exclude     = "^(autofs|binfmt_misc|bpf|cgroup2?|composefs|configfs|debugfs|devpts|devtmpfs|erofs|fuse\\..*|fusectl|hugetlbfs|iso9660|mqueue|nsfs|overlay|proc|procfs|pstore|rpc_pipefs|securityfs|selinuxfs|squashfs|sysfs|tmpfs|tracefs)$"
 		mount_points_exclude = "^/(dev|proc|run|sys|sysroot/ostree/deploy/.+|var/lib/docker/.+|var/lib/containers/.+)($|/)"
 	}
+
+	// step_cert_* / step_renew_* written by step-renew.service (cert-expiry alerting).
+	textfile {
+		directory = "/var/lib/immutable-deff/textfile"
+	}
 }
 
 // Jobs come from the exporters: job="integrations/unix" and job="integrations/self".
@@ -87,13 +92,23 @@ prometheus.exporter.self "alloy" { }
 prometheus.scrape "host" {
 	targets         = prometheus.exporter.unix.host.targets
 	scrape_interval = "60s"
-	forward_to      = [otelcol.receiver.prometheus.default.receiver]
+	forward_to      = [prometheus.relabel.client.receiver]
 }
 
 prometheus.scrape "alloy" {
 	targets         = prometheus.exporter.self.alloy.targets
 	scrape_interval = "60s"
-	forward_to      = [otelcol.receiver.prometheus.default.receiver]
+	forward_to      = [prometheus.relabel.client.receiver]
+}
+
+// device_class="client": laptops/workstations come and go, so server-side alerting gives
+// them a longer "stopped reporting" window than always-on servers.
+prometheus.relabel "client" {
+	rule {
+		target_label = "device_class"
+		replacement  = "client"
+	}
+	forward_to = [otelcol.receiver.prometheus.default.receiver]
 }
 
 otelcol.receiver.prometheus "default" {
