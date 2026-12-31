@@ -1,0 +1,141 @@
+// Laptop telemetry client. Enabled per host by `ujust telemetry`; nothing site-specific
+// lives here. The gateway URL comes from /etc/alloy/telemetry.env (TELEMETRY_URL), and the
+// client cert/key/CA come from systemd LoadCredential (alloy.service.d/20-telemetry.conf).
+//
+// Identity is the client cert. The gateway takes the CN from the verified cert and
+// overwrites source/host/cluster, so nothing here sets them.
+//
+// Offline: the exporter queue is on disk (otelcol.storage.file, public-preview, hence
+// --stability.level in telemetry.env) and retries forever, so data held while away from
+// the network drains on the next connect.
+
+logging {
+	level = "warn"
+}
+
+// ---- journal (system + user sessions) -------------------------------------------------
+
+loki.relabel "journal" {
+	forward_to = []
+
+	rule {
+		source_labels = ["__journal__systemd_unit"]
+		target_label  = "unit"
+	}
+
+	rule {
+		source_labels = ["__journal__systemd_user_unit"]
+		target_label  = "user_unit"
+	}
+
+	rule {
+		source_labels = ["__journal_syslog_identifier"]
+		target_label  = "syslog_identifier"
+	}
+
+	rule {
+		source_labels = ["__journal_priority_keyword"]
+		target_label  = "level"
+	}
+}
+
+loki.source.journal "system" {
+	// Backlog read on first start (and after long offline periods).
+	max_age       = "12h"
+	relabel_rules = loki.relabel.journal.rules
+	labels        = {job = "journal"}
+	forward_to    = [loki.process.journal.receiver]
+}
+
+loki.process "journal" {
+	stage.drop {
+		source = "level"
+		value  = "debug"
+	}
+
+	// Noisy desktop chatter at info/notice only; their warnings and errors still ship.
+	// Tune after seeing real volume.
+	stage.drop {
+		source              = "syslog_identifier,level"
+		separator           = ";"
+		expression          = "^(gnome-shell|gsd-.*|pipewire|wireplumber|tracker-miner-.*|xdg-desktop-portal.*);(info|notice)$"
+		drop_counter_reason = "desktop_noise"
+	}
+
+	forward_to = [otelcol.receiver.loki.journal.receiver]
+}
+
+otelcol.receiver.loki "journal" {
+	output {
+		logs = [otelcol.processor.batch.default.input]
+	}
+}
+
+// ---- host + self metrics ---------------------------------------------------------------
+
+prometheus.exporter.unix "host" {
+	filesystem {
+		// bootc/composefs mounts are read-only image layers; only real disks matter.
+		fs_types_exclude     = "^(autofs|binfmt_misc|bpf|cgroup2?|composefs|configfs|debugfs|devpts|devtmpfs|erofs|fuse\\..*|fusectl|hugetlbfs|iso9660|mqueue|nsfs|overlay|proc|procfs|pstore|rpc_pipefs|securityfs|selinuxfs|squashfs|sysfs|tmpfs|tracefs)$"
+		mount_points_exclude = "^/(dev|proc|run|sys|sysroot/ostree/deploy/.+|var/lib/docker/.+|var/lib/containers/.+)($|/)"
+	}
+}
+
+// Jobs come from the exporters: job="integrations/unix" and job="integrations/self".
+prometheus.exporter.self "alloy" { }
+
+prometheus.scrape "host" {
+	targets         = prometheus.exporter.unix.host.targets
+	scrape_interval = "60s"
+	forward_to      = [otelcol.receiver.prometheus.default.receiver]
+}
+
+prometheus.scrape "alloy" {
+	targets         = prometheus.exporter.self.alloy.targets
+	scrape_interval = "60s"
+	forward_to      = [otelcol.receiver.prometheus.default.receiver]
+}
+
+otelcol.receiver.prometheus "default" {
+	output {
+		metrics = [otelcol.processor.batch.default.input]
+	}
+}
+
+// ---- ship -------------------------------------------------------------------------------
+
+otelcol.processor.batch "default" {
+	output {
+		logs    = [otelcol.exporter.otlphttp.gateway.input]
+		metrics = [otelcol.exporter.otlphttp.gateway.input]
+	}
+}
+
+otelcol.storage.file "queue" { }
+
+otelcol.exporter.otlphttp "gateway" {
+	client {
+		endpoint = sys.env("TELEMETRY_URL")
+		// Under systemd's 20s TimeoutStopSec: with the default 30s, a request hung on an
+		// unreachable gateway outlives shutdown and systemd aborts Alloy (Fedora: SIGABRT + core).
+		timeout = "10s"
+
+		tls {
+			ca_file   = sys.env("CREDENTIALS_DIRECTORY") + "/ca.crt"
+			cert_file = sys.env("CREDENTIALS_DIRECTORY") + "/client.crt"
+			key_file  = sys.env("CREDENTIALS_DIRECTORY") + "/client.key"
+		}
+	}
+
+	sending_queue {
+		storage = otelcol.storage.file.queue.handler
+		// One sender keeps the backlog in order after an offline spell. With the default 10,
+		// newer metric batches overtook older ones and those samples were lost (2026-12-31 test).
+		num_consumers = 1
+	}
+
+	retry_on_failure {
+		// 0 = keep retrying; the on-disk queue holds data while off-network.
+		max_elapsed_time = "0s"
+	}
+}

@@ -1,0 +1,24 @@
+# Renew this machine's step-ca client certificate (enrolled by `ujust ca-enroll`).
+# Runs from step-renew.timer. No-op until the cert is past 2/3 of its lifetime, then
+# renews over mTLS with the current cert (needs reach to the CA: on-network or VPN).
+# Alloy only reads the cert at start (via LoadCredential), so restart it afterwards.
+[Unit]
+Description=Renew the step-ca machine certificate
+ConditionPathExists=/etc/step/certs/host.crt
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=STEPPATH=/etc/step
+# Default threshold: due once 66% of the lifetime has passed (~day 20 of 30).
+# Exit 1 = not due yet (skip cleanly); 0 = due; 2/255 = missing or broken.
+ExecCondition=/usr/bin/step certificate needs-renewal /etc/step/certs/host.crt
+ExecStart=/usr/bin/step ca renew --force /etc/step/certs/host.crt /etc/step/secrets/host.key
+ExecStartPost=/usr/bin/systemctl try-restart alloy.service
+
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/etc/step/certs /etc/step/secrets
+NoNewPrivileges=yes
