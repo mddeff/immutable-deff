@@ -1,0 +1,64 @@
+#!/usr/bin/bash
+# Run by step-renew.service (every 15 min from step-renew.timer).
+#
+# 1. Writes the cert's validity window as Prometheus textfile metrics, every run, so the
+#    expiry alert works off real data even when renewal is silently failing.
+# 2. Renews over mTLS once the cert is due (default: past 2/3 of its lifetime), then
+#    restarts Alloy (it only reads the cert at start, via LoadCredential).
+#
+# RENEW_AT (optional, e.g. "720h") overrides the threshold: "due when it expires within
+# RENEW_AT". Only for testing; see README.
+set -euo pipefail
+
+crt=/etc/step/certs/host.crt
+key=/etc/step/secrets/host.key
+dir=/var/lib/immutable-deff/textfile
+prom=$dir/step_cert.prom
+
+write_metrics() {
+	local subject cn nb na
+	subject=$(openssl x509 -in "$crt" -noout -subject -nameopt RFC2253)
+	cn=${subject#subject=}
+	cn=${cn#CN=}
+	cn=${cn%%,*}
+	nb=$(date -d "$(openssl x509 -in "$crt" -noout -startdate | cut -d= -f2-)" +%s)
+	na=$(date -d "$(openssl x509 -in "$crt" -noout -enddate | cut -d= -f2-)" +%s)
+	install -d -m 0755 "$dir"
+	cat > "$prom.tmp" <<PROM
+# HELP step_cert_not_before_seconds Start of the machine cert's validity (unix time).
+# TYPE step_cert_not_before_seconds gauge
+step_cert_not_before_seconds{cn="$cn"} $nb
+# HELP step_cert_not_after_seconds Expiry of the machine cert (unix time).
+# TYPE step_cert_not_after_seconds gauge
+step_cert_not_after_seconds{cn="$cn"} $na
+# HELP step_renew_last_run_timestamp_seconds Last run of step-renew (unix time).
+# TYPE step_renew_last_run_timestamp_seconds gauge
+step_renew_last_run_timestamp_seconds $(date +%s)
+# HELP step_renew_last_result Result of the last renewal attempt: 1 ok, 0 failed, -1 not due.
+# TYPE step_renew_last_result gauge
+step_renew_last_result $result
+PROM
+	chmod 0644 "$prom.tmp"
+	mv -f "$prom.tmp" "$prom"
+}
+
+result=-1
+# needs-renewal: exit 0 = due, 1 = not due, 2/255 = missing or broken (fail the unit).
+rc=0
+/usr/bin/step certificate needs-renewal ${RENEW_AT:+--expires-in "$RENEW_AT"} "$crt" || rc=$?
+case $rc in
+	0) ;;
+	1) write_metrics; exit 0 ;;
+	*) write_metrics; echo "step certificate needs-renewal failed (exit $rc)" >&2; exit "$rc" ;;
+esac
+
+if /usr/bin/step ca renew --force "$crt" "$key"; then
+	result=1
+	write_metrics
+	/usr/bin/systemctl try-restart alloy.service
+else
+	rc=$?
+	result=0
+	write_metrics
+	exit "$rc"
+fi
